@@ -1,0 +1,610 @@
+diff --git a/core/third_party/openvpn3/openvpn/client/cliopt.hpp b/core/third_party/openvpn3/openvpn/client/cliopt.hpp
+index 8d9f55e..bc66db1 100644
+--- a/core/third_party/openvpn3/openvpn/client/cliopt.hpp
++++ b/core/third_party/openvpn3/openvpn/client/cliopt.hpp
+@@ -262,7 +262,7 @@ class ClientOptions : public RC<thread_unsafe_refcount>
+ 
+ #if (defined(ENABLE_KOVPN) || defined(ENABLE_OVPNDCO) || defined(ENABLE_OVPNDCOWIN)) && !defined(OPENVPN_FORCE_TUN_NULL) && (!defined(OPENVPN_EXTERNAL_TUN_FACTORY) || defined(PROPEN_ALLOW_DCO_WITH_EXTERNAL_TUN))
+         if (config.clientconf.dco)
+-#if defined(USE_TUN_BUILDER)
++#if defined(USE_TUN_BUILDER) && !defined(PROPEN_LINUX_NATIVE_DCO)
+             dco = DCOTransport::new_controller(config.builder);
+ #else
+             dco = DCOTransport::new_controller(nullptr);
+diff --git a/core/third_party/openvpn3/openvpn/dco/ovpndcocli.hpp b/core/third_party/openvpn3/openvpn/dco/ovpndcocli.hpp
+index 079bea2..90a71e4 100644
+--- a/core/third_party/openvpn3/openvpn/dco/ovpndcocli.hpp
++++ b/core/third_party/openvpn3/openvpn/dco/ovpndcocli.hpp
+@@ -87,6 +87,8 @@ class OvpnDcoClient : public Client,
+ 
+     std::string tun_name() const override
+     {
++        if (config && !config->dev_name.empty())
++            return config->dev_name;
+         return OVPN_FAMILY_NAME;
+     }
+ 
+@@ -270,6 +272,12 @@ class OvpnDcoClient : public Client,
+                 if (genl)
+                     genl->stop();
+ 
++                if (remove_cmds)
++                {
++                    remove_cmds->execute_log();
++                    remove_cmds.reset();
++                }
++
+                 int res = TunNetlink::iface_del(os, config->dev_name);
+                 if (res != 0)
+                 {
+diff --git a/core/third_party/openvpn3/openvpn/dco/ovpndcowincli.hpp b/core/third_party/openvpn3/openvpn/dco/ovpndcowincli.hpp
+index 11ff6d8..e7aebfa 100644
+--- a/core/third_party/openvpn3/openvpn/dco/ovpndcowincli.hpp
++++ b/core/third_party/openvpn3/openvpn/dco/ovpndcowincli.hpp
+@@ -95,6 +95,15 @@ class OvpnDcoWinClient : public Client,
+                                        opt,
+                                        nullptr,
+                                        false);
++            if (state && state->mtu <= 0)
++            {
++                if (po->mtu > 0)
++                    state->mtu = po->mtu;
++                else if (config->tun.tun_prop.mtu > 0)
++                    state->mtu = config->tun.tun_prop.mtu;
++                else
++                    state->mtu = TUN_MTU_DEFAULT;
++            }
+             OPENVPN_LOG("CAPTURED OPTIONS:\n"
+                         << po->to_string());
+ 
+diff --git a/core/third_party/openvpn3/openvpn/tun/linux/client/sitnl.hpp b/core/third_party/openvpn3/openvpn/tun/linux/client/sitnl.hpp
+index 1194550..4f023d2 100644
+--- a/core/third_party/openvpn3/openvpn/tun/linux/client/sitnl.hpp
++++ b/core/third_party/openvpn3/openvpn/tun/linux/client/sitnl.hpp
+@@ -427,6 +427,7 @@ class SITNL
+         auto len = n->nlmsg_len - NLMSG_LENGTH(sizeof(*r));
+         int ifindex = 0;
+         int metric = 0;
++        uint32_t table = r->rtm_table;
+ 
+         IP::Addr gw;
+ 
+@@ -469,6 +470,10 @@ class SITNL
+             case RTA_PRIORITY:
+                 metric = *(unsigned int *)RTA_DATA(rta);
+                 break;
++            case RTA_TABLE:
++                if (RTA_PAYLOAD(rta) >= sizeof(uint32_t))
++                    table = *(const uint32_t *)RTA_DATA(rta);
++                break;
+             case RTA_GATEWAY:
+                 /* GW for the route */
+                 {
+@@ -495,7 +500,13 @@ class SITNL
+                                   << " proto=" << int(r->rtm_protocol)
+                                   << " scope=" << int(r->rtm_scope)
+                                   << " type=" << int(r->rtm_type)
+-                                  << " table=" << int(r->rtm_table));
++                                  << " table=" << table);
++
++        if (table != RT_TABLE_MAIN)
++        {
++            OPENVPN_LOG_RTNL(__func__ << ": Ignore route outside main table: " << table);
++            return 0;
++        }
+ 
+         if (!gw.defined() || ifindex <= 0)
+         {
+@@ -805,7 +816,7 @@ class SITNL
+         }
+ 
+         ret = sitnl_send(&req.n, 0, 0, NULL, NULL);
+-        if ((ret < 0) && (errno == EEXIST))
++        if (ret == -EEXIST)
+         {
+             ret = 0;
+         }
+@@ -915,7 +926,7 @@ class SITNL
+         }
+ 
+         ret = sitnl_send(&req.n, 0, 0, NULL, NULL);
+-        if ((ret < 0) && (errno == EEXIST))
++        if (ret == -EEXIST)
+         {
+             ret = 0;
+         }
+diff --git a/core/third_party/openvpn3/openvpn/tun/win/client/tunsetup.hpp b/core/third_party/openvpn3/openvpn/tun/win/client/tunsetup.hpp
+index 6f20fc0..93644ec 100644
+--- a/core/third_party/openvpn3/openvpn/tun/win/client/tunsetup.hpp
++++ b/core/third_party/openvpn3/openvpn/tun/win/client/tunsetup.hpp
+@@ -21,6 +21,7 @@
+ #include <utility>
+ #include <thread>
+ #include <algorithm>
++#include <cstring>
+ 
+ #include <openvpn/common/exception.hpp>
+ #include <openvpn/common/rc.hpp>
+@@ -446,6 +447,9 @@ class Setup : public SetupBase
+         // set local4 and local6 to point to IPv4/6 route configurations
+         const TunBuilderCapture::RouteAddress *local4 = pull.vpn_ipv4();
+         const TunBuilderCapture::RouteAddress *local6 = pull.vpn_ipv6();
++#ifdef PROPEN_EXTERNAL_DNS_FW
++        const ULONG eff_mtu = (pull.mtu >= 576) ? static_cast<ULONG>(pull.mtu) : 1500;
++#endif
+ 
+         if (!l2_post)
+         {
+@@ -474,6 +478,37 @@ class Setup : public SetupBase
+             // Process ifconfig and topology
+             if (!l2_post)
+             {
++#ifdef PROPEN_EXTERNAL_DNS_FW
++                // Propen manages WFP, NRPT, adapter DNS, and split-tunnel routing directly.
++                // Assign the tunnel IPv4 address natively via CreateUnicastIpAddressEntry with
++                // IpDadStatePreferred (matching PropenWintunClient) so DCO-Win never stalls in
++                // Tentative DAD state or emits WSAEHOSTUNREACH, and omit gateway= so Windows
++                // does not create a competing 0.0.0.0/0 route.
++                const IP::Addr localaddr = IP::Addr::from_string(local4->address);
++                if (tun_type_ == TapWindows6)
++                {
++                    const IP::Addr remoteaddr = IP::Addr::from_string(local4->gateway);
++                    if (local4->net30)
++                        Util::tap_configure_topology_net30(th, localaddr, remoteaddr);
++                    else
++                        Util::tap_configure_topology_subnet(th, localaddr, local4->prefix_length);
++                }
++                if (tap.index_defined() && localaddr.defined() && !localaddr.is_ipv6())
++                {
++                    create.add(new ActionSetUnicastAddress4(tap.index, localaddr.to_ipv4().to_uint32(), static_cast<UINT8>(local4->prefix_length)));
++                    destroy.add(new ActionDeleteUnicastAddress4(tap.index, localaddr.to_ipv4().to_uint32(), static_cast<UINT8>(local4->prefix_length)));
++                    create.add(new ActionSetInterfaceMtuMetric(tap.index, AF_INET, eff_mtu, 5));
++                }
++                else
++                {
++                    const std::string netmask = IPv4::Addr::netmask_from_prefix_len(local4->prefix_length).to_string();
++                    create.add(new WinCmd("netsh interface ip set interface " + tap_index_name + " metric=5"));
++                    create.add(new WinCmd("netsh interface ip set address " + tap_index_name + " static " + local4->address + ' ' + netmask + " store=active"));
++                    destroy.add(new WinCmd("netsh interface ip delete address " + tap_index_name + ' ' + local4->address + " gateway=all store=active"));
++                    if (tap.index_defined())
++                        create.add(new ActionSetInterfaceMtuMetric(tap.index, AF_INET, eff_mtu, 5));
++                }
++#else
+                 // set high metric on interface so that rogue route which Windows creates (0.0.0.0/0)
+                 // won't affect anything
+                 create.add(new WinCmd("netsh interface ip set interface " + tap_index_name + " metric=9000"));
+@@ -481,9 +516,9 @@ class Setup : public SetupBase
+                 const std::string metric = route_metric_opt(pull, *local4, MT_IFACE);
+                 const std::string netmask = IPv4::Addr::netmask_from_prefix_len(local4->prefix_length).to_string();
+                 const IP::Addr localaddr = IP::Addr::from_string(local4->address);
+-                const IP::Addr remoteaddr = IP::Addr::from_string(local4->gateway);
+                 if (tun_type_ == TapWindows6)
+                 {
++                    const IP::Addr remoteaddr = IP::Addr::from_string(local4->gateway);
+                     if (local4->net30)
+                         Util::tap_configure_topology_net30(th, localaddr, remoteaddr);
+                     else
+@@ -511,21 +546,40 @@ class Setup : public SetupBase
+                             cmd_delroute->execute(os);
+                             cmd_setmetric->execute(os);
+                         } });
++#endif
+             }
+         }
+ 
+         // Should we block IPv6?
+         if (pull.block_ipv6)
+         {
++            DWORD lo_idx = 1;
++            {
++                PMIB_IF_TABLE2 if_table = nullptr;
++                if (::GetIfTable2(&if_table) == NO_ERROR && if_table)
++                {
++                    for (ULONG i = 0; i < if_table->NumEntries; ++i)
++                    {
++                        if (if_table->Table[i].Type == IF_TYPE_SOFTWARE_LOOPBACK)
++                        {
++                            lo_idx = if_table->Table[i].InterfaceIndex;
++                            break;
++                        }
++                    }
++                    ::FreeMibTable(if_table);
++                }
++            }
++            const std::string lo_arg = " interface=" + to_string(lo_idx);
+             static const char *const block_ipv6_net[] = {
++                "64:ff9b::/96",
+                 "2000::/4",
+                 "3000::/4",
+                 "fc00::/7",
+             };
+             for (size_t i = 0; i < array_size(block_ipv6_net); ++i)
+             {
+-                create.add(new WinCmd("netsh interface ipv6 add route " + std::string(block_ipv6_net[i]) + " interface=1 store=active"));
+-                destroy.add(new WinCmd("netsh interface ipv6 delete route " + std::string(block_ipv6_net[i]) + " interface=1 store=active"));
++                create.add(new WinCmd("netsh interface ipv6 add route " + std::string(block_ipv6_net[i]) + lo_arg + " metric=1 store=active"));
++                destroy.add(new WinCmd("netsh interface ipv6 delete route " + std::string(block_ipv6_net[i]) + lo_arg + " store=active"));
+             }
+         }
+ 
+@@ -545,6 +599,10 @@ class Setup : public SetupBase
+ 
+             create.add(new WinCmd("netsh interface ipv6 add route " + local6->gateway + '/' + to_string(local6->prefix_length) + ' ' + tap_index_name + ' ' + ipv6_next_hop + " store=active"));
+             destroy.add(new WinCmd("netsh interface ipv6 delete route " + local6->gateway + '/' + to_string(local6->prefix_length) + ' ' + tap_index_name + ' ' + ipv6_next_hop + " store=active"));
++#ifdef PROPEN_EXTERNAL_DNS_FW
++            if (tap.index_defined())
++                create.add(new ActionSetInterfaceMtuMetric(tap.index, AF_INET6, eff_mtu, 5));
++#endif
+         }
+ 
+         // Process Routes
+@@ -645,10 +703,30 @@ class Setup : public SetupBase
+                     throw tun_win_setup("redirect-gateway error: cannot find gateway for bypass route");
+             }
+ 
++#ifdef PROPEN_EXTERNAL_DNS_FW
++            if (tap.index_defined() && tun_type_ != TapWindows6)
++            {
++                // Install on-link (NextHop 0.0.0.0, metric 0) /1 catch-all routes natively via
++                // CreateIpForwardEntry2 (matching PropenWintunClient) so L3 DCO-Win never waits on
++                // neighbor Probe/ARP resolution for local4->gateway (e.g. 10.96.0.1).
++                create.add(new ActionAddOnLinkRoute4(tap.index, 0x00000000u, 1));
++                create.add(new ActionAddOnLinkRoute4(tap.index, 0x80000000u, 1));
++                destroy.add(new ActionDeleteOnLinkRoute4(tap.index, 0x00000000u, 1));
++                destroy.add(new ActionDeleteOnLinkRoute4(tap.index, 0x80000000u, 1));
++            }
++            else
++            {
++                create.add(new WinCmd("netsh interface ip add route 0.0.0.0/1 " + tap_index_name + ' ' + local4->gateway + " store=active"));
++                create.add(new WinCmd("netsh interface ip add route 128.0.0.0/1 " + tap_index_name + ' ' + local4->gateway + " store=active"));
++                destroy.add(new WinCmd("netsh interface ip delete route 0.0.0.0/1 " + tap_index_name + ' ' + local4->gateway + " store=active"));
++                destroy.add(new WinCmd("netsh interface ip delete route 128.0.0.0/1 " + tap_index_name + ' ' + local4->gateway + " store=active"));
++            }
++#else
+             create.add(new WinCmd("netsh interface ip add route 0.0.0.0/1 " + tap_index_name + ' ' + local4->gateway + " store=active"));
+             create.add(new WinCmd("netsh interface ip add route 128.0.0.0/1 " + tap_index_name + ' ' + local4->gateway + " store=active"));
+             destroy.add(new WinCmd("netsh interface ip delete route 0.0.0.0/1 " + tap_index_name + ' ' + local4->gateway + " store=active"));
+             destroy.add(new WinCmd("netsh interface ip delete route 128.0.0.0/1 " + tap_index_name + ' ' + local4->gateway + " store=active"));
++#endif
+         }
+ 
+         // Process IPv6 redirect-gateway
+@@ -660,6 +738,7 @@ class Setup : public SetupBase
+             destroy.add(new WinCmd("netsh interface ipv6 delete route 8000::/1 " + tap_index_name + ' ' + ipv6_next_hop + " store=active"));
+         }
+ 
++#ifndef PROPEN_EXTERNAL_DNS_FW
+         // Process redirect-gateway "block-local" flag:
+         // Block traffic on all interfaces but VPN and loopback
+         const bool use_wfp = IsWindows8OrGreater();
+@@ -860,6 +939,7 @@ class Setup : public SetupBase
+                 destroy.add(new WinCmd("ipconfig /flushdns"));
+             }
+         }
++#endif
+ 
+         // Process WINS Servers
+         //
+@@ -962,6 +1042,322 @@ class Setup : public SetupBase
+         return "";
+     }
+ 
++#ifdef PROPEN_EXTERNAL_DNS_FW
++    class ActionSetUnicastAddress4 : public Action
++    {
++      public:
++        ActionSetUnicastAddress4(const DWORD iface_index_arg,
++                                 const uint32_t addr_host_arg,
++                                 const UINT8 prefix_len_arg)
++            : iface_index_(iface_index_arg),
++              addr_host_(addr_host_arg),
++              prefix_len_(prefix_len_arg)
++        {
++        }
++
++        void execute(std::ostream &os) override
++        {
++            os << to_string() << "\n";
++            NET_LUID luid;
++            std::memset(&luid, 0, sizeof(luid));
++            DWORD lst = ::ConvertInterfaceIndexToLuid((NET_IFINDEX)iface_index_, &luid);
++            if (lst != NO_ERROR)
++            {
++                std::ostringstream err;
++                err << "ConvertInterfaceIndexToLuid(if=" << iface_index_ << ") failed: " << lst;
++                os << err.str() << "\n";
++                throw tun_win_setup(err.str());
++            }
++            MIB_UNICASTIPADDRESS_ROW row;
++            ::InitializeUnicastIpAddressEntry(&row);
++            row.InterfaceLuid = luid;
++            row.Address.si_family = AF_INET;
++            row.Address.Ipv4.sin_family = AF_INET;
++            row.Address.Ipv4.sin_addr.s_addr = ::htonl(addr_host_);
++            row.OnLinkPrefixLength = prefix_len_;
++            row.DadState = IpDadStatePreferred;
++            DWORD st = ::CreateUnicastIpAddressEntry(&row);
++            if (st == ERROR_OBJECT_ALREADY_EXISTS)
++            {
++                // Persistent ovpn-dco-win adapters can retain a stale Tentative entry;
++                // force DadState=IpDadStatePreferred so sockets never hit WSAEHOSTUNREACH.
++                MIB_UNICASTIPADDRESS_ROW existing;
++                ::InitializeUnicastIpAddressEntry(&existing);
++                existing.InterfaceLuid = luid;
++                existing.Address = row.Address;
++                DWORD gst = ::GetUnicastIpAddressEntry(&existing);
++                if (gst == NO_ERROR)
++                {
++                    if (existing.DadState != IpDadStatePreferred || existing.OnLinkPrefixLength != prefix_len_)
++                    {
++                        // SetUnicastIpAddressEntry ignores DadState on Windows; delete and
++                        // recreate so CreateUnicastIpAddressEntry honors IpDadStatePreferred.
++                        DWORD dst = ::DeleteUnicastIpAddressEntry(&existing);
++                        if (dst != NO_ERROR && dst != ERROR_NOT_FOUND)
++                            os << "DeleteUnicastIpAddressEntry(" << to_string() << ") failed: " << dst << "\n";
++                        DWORD cst = ::CreateUnicastIpAddressEntry(&row);
++                        if (cst != NO_ERROR && cst != ERROR_OBJECT_ALREADY_EXISTS)
++                            os << "CreateUnicastIpAddressEntry(recreate " << to_string() << ") failed: " << cst << "\n";
++                    }
++                }
++                else
++                {
++                    os << "GetUnicastIpAddressEntry(" << to_string() << ") failed: " << gst << "\n";
++                }
++            }
++            else if (st != NO_ERROR)
++            {
++                std::ostringstream err;
++                err << "CreateUnicastIpAddressEntry(" << to_string() << ") failed: " << st;
++                os << err.str() << "\n";
++                throw tun_win_setup(err.str());
++            }
++        }
++
++        std::string to_string() const override
++        {
++            std::ostringstream os;
++            os << "ActionSetUnicastAddress4 if=" << iface_index_
++               << " addr=" << IPv4::Addr::from_uint32(addr_host_).to_string()
++               << "/" << static_cast<int>(prefix_len_)
++               << " dad=Preferred";
++            return os.str();
++        }
++
++      private:
++        const DWORD iface_index_;
++        const uint32_t addr_host_;
++        const UINT8 prefix_len_;
++    };
++
++    class ActionDeleteUnicastAddress4 : public Action
++    {
++      public:
++        ActionDeleteUnicastAddress4(const DWORD iface_index_arg,
++                                    const uint32_t addr_host_arg,
++                                    const UINT8 prefix_len_arg)
++            : iface_index_(iface_index_arg),
++              addr_host_(addr_host_arg),
++              prefix_len_(prefix_len_arg)
++        {
++        }
++
++        void execute(std::ostream &os) override
++        {
++            os << to_string() << "\n";
++            NET_LUID luid;
++            std::memset(&luid, 0, sizeof(luid));
++            if (::ConvertInterfaceIndexToLuid((NET_IFINDEX)iface_index_, &luid) != NO_ERROR)
++                return;
++            MIB_UNICASTIPADDRESS_ROW row;
++            ::InitializeUnicastIpAddressEntry(&row);
++            row.InterfaceLuid = luid;
++            row.Address.si_family = AF_INET;
++            row.Address.Ipv4.sin_family = AF_INET;
++            row.Address.Ipv4.sin_addr.s_addr = ::htonl(addr_host_);
++            row.OnLinkPrefixLength = prefix_len_;
++            DWORD st = ::DeleteUnicastIpAddressEntry(&row);
++            if (st != NO_ERROR && st != ERROR_NOT_FOUND)
++                os << "DeleteUnicastIpAddressEntry(if=" << iface_index_ << ") failed: " << st << "\n";
++        }
++
++        std::string to_string() const override
++        {
++            std::ostringstream os;
++            os << "ActionDeleteUnicastAddress4 if=" << iface_index_
++               << " addr=" << IPv4::Addr::from_uint32(addr_host_).to_string()
++               << "/" << static_cast<int>(prefix_len_);
++            return os.str();
++        }
++
++      private:
++        const DWORD iface_index_;
++        const uint32_t addr_host_;
++        const UINT8 prefix_len_;
++    };
++
++    class ActionAddOnLinkRoute4 : public Action
++    {
++      public:
++        ActionAddOnLinkRoute4(const DWORD iface_index_arg,
++                              const uint32_t prefix_host_arg,
++                              const UINT8 prefix_len_arg)
++            : iface_index_(iface_index_arg),
++              prefix_host_(prefix_host_arg),
++              prefix_len_(prefix_len_arg)
++        {
++        }
++
++        void execute(std::ostream &os) override
++        {
++            os << to_string() << "\n";
++            NET_LUID luid;
++            std::memset(&luid, 0, sizeof(luid));
++            DWORD lst = ::ConvertInterfaceIndexToLuid((NET_IFINDEX)iface_index_, &luid);
++            if (lst != NO_ERROR)
++            {
++                std::ostringstream err;
++                err << "ConvertInterfaceIndexToLuid(if=" << iface_index_ << ") failed: " << lst;
++                os << err.str() << "\n";
++                throw tun_win_setup(err.str());
++            }
++            MIB_IPFORWARD_ROW2 row;
++            ::InitializeIpForwardEntry(&row);
++            row.InterfaceLuid = luid;
++            row.InterfaceIndex = (NET_IFINDEX)iface_index_;
++            row.DestinationPrefix.Prefix.si_family = AF_INET;
++            row.DestinationPrefix.Prefix.Ipv4.sin_family = AF_INET;
++            row.DestinationPrefix.Prefix.Ipv4.sin_addr.s_addr = ::htonl(prefix_host_);
++            row.DestinationPrefix.PrefixLength = prefix_len_;
++            row.NextHop.si_family = AF_INET;
++            row.NextHop.Ipv4.sin_family = AF_INET;
++            row.NextHop.Ipv4.sin_addr.s_addr = 0;
++            row.Metric = 0;
++            row.Protocol = static_cast<NL_ROUTE_PROTOCOL>(MIB_IPPROTO_NETMGMT);
++            DWORD st = ::CreateIpForwardEntry2(&row);
++            if (st != NO_ERROR && st != ERROR_OBJECT_ALREADY_EXISTS)
++            {
++                std::ostringstream err;
++                err << "CreateIpForwardEntry2(" << to_string() << ") failed: " << st;
++                os << err.str() << "\n";
++                throw tun_win_setup(err.str());
++            }
++        }
++
++        std::string to_string() const override
++        {
++            std::ostringstream os;
++            os << "ActionAddOnLinkRoute4 if=" << iface_index_
++               << " prefix=" << IPv4::Addr::from_uint32(prefix_host_).to_string()
++               << "/" << static_cast<int>(prefix_len_)
++               << " nexthop=0.0.0.0 metric=0";
++            return os.str();
++        }
++
++      private:
++        const DWORD iface_index_;
++        const uint32_t prefix_host_;
++        const UINT8 prefix_len_;
++    };
++
++    class ActionDeleteOnLinkRoute4 : public Action
++    {
++      public:
++        ActionDeleteOnLinkRoute4(const DWORD iface_index_arg,
++                                 const uint32_t prefix_host_arg,
++                                 const UINT8 prefix_len_arg)
++            : iface_index_(iface_index_arg),
++              prefix_host_(prefix_host_arg),
++              prefix_len_(prefix_len_arg)
++        {
++        }
++
++        void execute(std::ostream &os) override
++        {
++            os << to_string() << "\n";
++            NET_LUID luid;
++            std::memset(&luid, 0, sizeof(luid));
++            if (::ConvertInterfaceIndexToLuid((NET_IFINDEX)iface_index_, &luid) != NO_ERROR)
++                return;
++            MIB_IPFORWARD_ROW2 row;
++            ::InitializeIpForwardEntry(&row);
++            row.InterfaceLuid = luid;
++            row.InterfaceIndex = (NET_IFINDEX)iface_index_;
++            row.DestinationPrefix.Prefix.si_family = AF_INET;
++            row.DestinationPrefix.Prefix.Ipv4.sin_family = AF_INET;
++            row.DestinationPrefix.Prefix.Ipv4.sin_addr.s_addr = ::htonl(prefix_host_);
++            row.DestinationPrefix.PrefixLength = prefix_len_;
++            row.NextHop.si_family = AF_INET;
++            row.NextHop.Ipv4.sin_family = AF_INET;
++            row.NextHop.Ipv4.sin_addr.s_addr = 0;
++            DWORD st = ::DeleteIpForwardEntry2(&row);
++            if (st != NO_ERROR && st != ERROR_NOT_FOUND)
++                os << "DeleteIpForwardEntry2(if=" << iface_index_ << ") failed: " << st << "\n";
++        }
++
++        std::string to_string() const override
++        {
++            std::ostringstream os;
++            os << "ActionDeleteOnLinkRoute4 if=" << iface_index_
++               << " prefix=" << IPv4::Addr::from_uint32(prefix_host_).to_string()
++               << "/" << static_cast<int>(prefix_len_)
++               << " nexthop=0.0.0.0";
++            return os.str();
++        }
++
++      private:
++        const DWORD iface_index_;
++        const uint32_t prefix_host_;
++        const UINT8 prefix_len_;
++    };
++
++    class ActionSetInterfaceMtuMetric : public Action
++    {
++      public:
++        ActionSetInterfaceMtuMetric(const DWORD iface_index_arg,
++                                    const ADDRESS_FAMILY af_arg,
++                                    const ULONG mtu_arg,
++                                    const ULONG metric_arg)
++            : iface_index_(iface_index_arg),
++              af_(af_arg),
++              mtu_(mtu_arg),
++              metric_(metric_arg)
++        {
++        }
++
++        void execute(std::ostream &os) override
++        {
++            os << to_string() << "\n";
++            if (iface_index_ == DWORD(-1) || iface_index_ == 0)
++            {
++                os << "ActionSetInterfaceMtuMetric: invalid interface index\n";
++                return;
++            }
++            MIB_IPINTERFACE_ROW row;
++            ::InitializeIpInterfaceEntry(&row);
++            row.InterfaceIndex = iface_index_;
++            row.Family = af_;
++            DWORD st = ::GetIpInterfaceEntry(&row);
++            if (st != NO_ERROR)
++            {
++                os << "GetIpInterfaceEntry(if=" << iface_index_ << ", af=" << af_ << ") failed: " << st << "\n";
++                return;
++            }
++            if (af_ == AF_INET6)
++            {
++                if (mtu_ >= 1280)
++                    row.NlMtu = mtu_;
++            }
++            else if (mtu_ >= 576)
++            {
++                row.NlMtu = mtu_;
++            }
++            row.SitePrefixLength = 0;
++            row.UseAutomaticMetric = FALSE;
++            row.Metric = metric_;
++            st = ::SetIpInterfaceEntry(&row);
++            if (st != NO_ERROR)
++                os << "SetIpInterfaceEntry(if=" << iface_index_ << ", af=" << af_ << ", mtu=" << mtu_ << ") failed: " << st << "\n";
++        }
++
++        std::string to_string() const override
++        {
++            std::ostringstream os;
++            os << "ActionSetInterfaceMtuMetric if=" << iface_index_
++               << " af=" << af_
++               << " mtu=" << mtu_
++               << " metric=" << metric_;
++            return os.str();
++        }
++
++      private:
++        const DWORD iface_index_;
++        const ADDRESS_FAMILY af_;
++        const ULONG mtu_;
++        const ULONG metric_;
++    };
++#endif
++
+ #if _WIN32_WINNT >= 0x0600 // Vista+
+     WFP::Context::Ptr wfp{new WFP::Context};
+ #endif

@@ -1,0 +1,122 @@
+name: Release Draft
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Action to perform"
+        required: true
+        type: choice
+        default: create_draft
+        options:
+          - create_draft
+          - publish
+      tag:
+        description: "Release tag (e.g. v1.0.0-beta)"
+        required: true
+        type: string
+      title:
+        description: "Release title (required for create_draft)"
+        required: false
+        type: string
+        default: ""
+      notes:
+        description: "Release notes (optional for create_draft)"
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "Mark release as pre-release (used for create_draft)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-draft-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  release-draft:
+    name: Manage Draft Release
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Create or publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MODE: ${{ inputs.mode }}
+          TAG: ${{ inputs.tag }}
+          TITLE: ${{ inputs.title }}
+          NOTES: ${{ inputs.notes }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Invalid tag format: ${TAG}" >&2
+            exit 1
+          fi
+
+          case "${MODE}" in
+            create_draft|publish) ;;
+            *)
+              echo "ERROR: Invalid mode: ${MODE}" >&2
+              exit 1
+              ;;
+          esac
+
+          if [[ -z "${GH_REPO}" || ! "${GH_REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "ERROR: Invalid GH_REPO: ${GH_REPO}" >&2
+            exit 1
+          fi
+
+          MATCH="$(gh api --paginate "repos/${GH_REPO}/releases?per_page=100" | jq -sc --arg tag "${TAG}" '[.[][] | select(.tag_name == $tag)]')"
+          COUNT="$(jq 'length' <<<"${MATCH}")"
+          if [[ "${COUNT}" -gt 1 ]]; then
+            echo "ERROR: Multiple releases found for tag ${TAG} (${COUNT})." >&2
+            exit 1
+          fi
+
+          if [[ "${MODE}" == "create_draft" ]]; then
+            if [[ -z "${TITLE}" ]]; then
+              echo "ERROR: title is required when mode=create_draft." >&2
+              exit 1
+            fi
+            if [[ "${COUNT}" -eq 1 ]]; then
+              IS_DRAFT="$(jq -r '.[0].draft' <<<"${MATCH}")"
+              if [[ "${IS_DRAFT}" != "true" ]]; then
+                echo "ERROR: Release ${TAG} already exists and is already published (not a draft)." >&2
+                exit 1
+              fi
+              EDIT_ARGS=(release edit "${TAG}" "--title=${TITLE}" "--notes=${NOTES}")
+              if [[ "${PRERELEASE}" == "true" ]]; then
+                EDIT_ARGS+=(--prerelease)
+              else
+                EDIT_ARGS+=(--prerelease=false)
+              fi
+              gh "${EDIT_ARGS[@]}"
+              echo "Updated existing draft release ${TAG}."
+              exit 0
+            fi
+            ARGS=(release create "${TAG}" --draft --target main "--title=${TITLE}" "--notes=${NOTES}")
+            if [[ "${PRERELEASE}" == "true" ]]; then
+              ARGS+=(--prerelease)
+            fi
+            gh "${ARGS[@]}"
+            echo "Created draft release ${TAG}."
+          else
+            if [[ "${COUNT}" -ne 1 ]]; then
+              echo "ERROR: Draft release ${TAG} not found." >&2
+              exit 1
+            fi
+            IS_DRAFT="$(jq -r '.[0].draft' <<<"${MATCH}")"
+            if [[ "${IS_DRAFT}" != "true" ]]; then
+              echo "ERROR: Release ${TAG} is not a draft." >&2
+              exit 1
+            fi
+            gh release edit "${TAG}" --draft=false
+            echo "Published release ${TAG}."
+          fi
